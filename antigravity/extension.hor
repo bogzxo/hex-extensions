@@ -7,13 +7,16 @@
 let extension = {
     name: "Antigravity",
     description: "Google's Antigravity CLI (agy) run from the Agents panel on your Google subscription, connected to Hex and finding code through its index.",
-    version: "1.3.0",
+    version: "1.5.0",
     author: "bogz",
     settings: {
         budget: { title: "Answer size", about: "The most characters a harness answer is for Antigravity when it doesn't say, about four to a token.", kind: "number", least: 1000, most: 60000, step: 1000, default: 6000 },
         server: { title: "Server name", about: "What the server is called in .agents/mcp_config.json.", kind: "text", default: "hex" },
         program: { title: "Program", about: "The agy Hex runs from the Agents panel, a name on PATH or a whole path.", kind: "text", default: "agy" },
         model: { title: "Model", about: "The model it asks for, as agy models lists them, its own default when empty.", kind: "text", default: "" },
+        effort: { title: "Effort", about: "How hard it thinks, its own default when empty.", kind: "choice",
+            choices: ["", "low", "medium", "high", "xhigh", "max"], labels: ["Default", "Low", "Medium", "High", "Extra high", "Max"], default: "" },
+        sandbox: { title: "Terminal sandbox", about: "Run terminal commands inside Antigravity's sandbox.", kind: "flag", default: false },
         mode: { title: "Approvals", about: "What it may do without asking, nobody being there to be asked in the panel. What it isn't let do it's told it can't, and goes on.", kind: "choice",
             choices: ["accept-edits", "plan", "auto", "anything"], labels: ["Edits accepted", "Plan only", "Auto (sandboxed)", "Anything"],
             help: ["Changes files, the rest refused.", "Reads and plans, changes nothing.", "Runs what it judges safe in agy's sandbox.", "Runs anything at all, careful."], default: "accept-edits" }
@@ -21,40 +24,77 @@ let extension = {
 };
 
 // What it's told as it connects, after what Hex tells every agent
-let instructions = "Find code through Hex before grep_search, find_by_name or view_file of whole files. hex_map once to see the workspace, hex_symbols for where something is declared, hex_search for text (ranked, grouped by file), hex_refs for where a name is used, hex_skim for what files are, hex_read with a symbol to read one method or class instead of the file. Every answer is path:line and ends with the index generation, hex_changes says what moved since. hex_terminal_run runs a command and waits for it.";
+let instructions = "Find code through Hex before grep_search, find_by_name or view_file of whole files. hex_map once to see the workspace, hex_symbols for where something is declared, hex_search for text (ranked, grouped by file), hex_refs for where a name is used, hex_skim for what files are, hex_read with a symbol to read one method or class instead of the file. Every answer is path:line and ends with the index generation, hex_changes says what moved since. When terminal tools are enabled, hex_terminal_run runs a command and waits for it.";
 
-// What the Agents panel offers over its box, each kept in the setting of its id. The models here are agy models' list
-// when this was written, there only until agy says its own as Hex starts (ask_models), the effort of a Gemini in its name
+// What the Agents panel offers over its box, each kept in the setting of its id. The models here are agy 1.5.22's list,
+// there only until agy says its own as Hex starts (ask_models)
 let options = [
     { id: "model", title: "Model", icon: "sparkle", choices: [
         { value: "", label: "Default model" },
-        { value: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" }, { value: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
-        { value: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" }, { value: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)" },
-        { value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6 (Thinking)" }, { value: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" }] },
+        { value: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+        { value: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)" },
+        { value: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)" },
+        { value: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+        { value: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)" },
+        { value: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+        { value: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+        { value: "gemini-pro-orchestrator-argon", label: "Orchestrator (Argon)" },
+        { value: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+        { value: "claude-sonnet-5-5-high", label: "Claude Sonnet 5.5 (High)" }] },
+    { id: "effort", title: "Effort", icon: "lightbulb", choices: [
+        { value: "", label: "Default effort" }, { value: "low", label: "Low" }, { value: "medium", label: "Medium" },
+        { value: "high", label: "High" }, { value: "xhigh", label: "Extra high" }, { value: "max", label: "Max" }] },
     { id: "mode", title: "Approvals", icon: "shield", choices: [
         { value: "accept-edits", label: "Edits allowed" }, { value: "plan", label: "Plan only" }, { value: "auto", label: "Auto (sandboxed)" }, { value: "anything", label: "Anything" }] }
 ];
 
-// The text a chat has been streamed so far and the model it runs, by chat id. agy says its answer in fragments, which
-// are one row here
-let pending = {};
+let teach_start = "<!-- hex tools -->";
+let teach_end = "<!-- /hex tools -->";
+let teaching = "## Finding code\n\nThis folder is open in Hex, which Antigravity reaches as the `hex` MCP server. Use its tools before grep_search, find_by_name or view_file of whole files.\n\n- `hex_map`, `hex_files` for the layout, `hex_symbols` for declarations, `hex_refs` for uses\n- `hex_search` text or a regex, ranked and grouped by file\n- `hex_skim` what files are, `hex_read` with a symbol for one method or class\n- `hex_terminal_run` to run a command and wait, `hex_changes` for what moved since an answer\n";
+
+// The hex object kept for callbacks, and cached model reads
+let hex_of = { hex: null };
+let ignored_caches = {};
+
+func read_cache(hex, path) {
+    if (hex.try_read == null || !hex.exists(path)) return null;
+    let read = hex.try_read(path);
+    let cached = read.text == null ? null : hex.json_parse(read.text);
+    if (typeof(cached) == "object") return cached;
+    if (ignored_caches[path] != true) {
+        ignored_caches[path] = true;
+        print("Could not read the optional cache " + path + ".");
+    }
+    return null;
+}
+
+func models_file(hex) { return hex.temp + "/antigravity-models.json"; }
+
+// Whether a chat has streamed any text this turn and the model it runs, by chat id
 let responded = {};
 let models = {};
 
 func on_start(hex) {
+    hex_of.hex = hex;
     if (hex.agent == null) {
         hex.say("needs a Hex with the agent harness (hex.agent)");
         return;
     }
+    if (hex.temp != null) {
+        let kept = read_cache(hex, models_file(hex))?.models;
+        if (typeof(kept) == "list" && len(kept) > 0) listed = kept;
+    }
     say_who(hex);
     ask_models(hex);
     ask_commands(hex);
+    ask_usage(hex);
     hex.command("Connect Antigravity to this folder", hex => connect(hex));
+    hex.command("Teach Antigravity the Hex tools", hex => teach(hex));
 }
 
 func on_setting(hex, name, value) {
     say_who(hex);
-    if (name == "program") { ask_models(hex); ask_commands(hex); }
+    if (name == "program") { ask_models(hex); ask_commands(hex); ask_usage(hex); }
 }
 
 // The models the account may use as agy says them (agy models, an id and its name a line), so the picker has every
@@ -68,8 +108,58 @@ func ask_models(hex) {
         let found = models_of(said);
         if (len(found) == 0) return;
         listed = found;
+        if (hex.json_set != null && hex.temp != null) hex.json_set(models_file(hex), ["models"], found);
         say_who(hex);
     });
+}
+
+func model_names_now() {
+    let source = len(listed) > 0 ? listed : options[0].choices;
+    let names = [];
+    for (each in source)
+        if (len(each.value ?? "") > 0 && len(each.label ?? "") > 0)
+            names.push({ id: each.value, name: each.label });
+    return names;
+}
+
+// Proactive account quota read via agy usage --json, published to Hex's account limits panel
+func ask_usage(hex) {
+    if (hex == null || hex.program_output == null) return;
+    hex.program_output(hex.setting("program"), ["usage", "--json"], (hex, output) => {
+        let data = command_result(hex, output)?.command?.data;
+        if (data == null && output != null) {
+            for (line in output.split("\n")) {
+                if (data != null || !line.trim().starts_with("{")) continue;
+                let parsed = hex.json_parse(line);
+                if (parsed?.groups != null) data = parsed;
+            }
+        }
+        if (data != null) report_usage(hex, null, data);
+    });
+}
+
+func usage_kind_of(id) {
+    if (id == "gemini-5h") return "five_hour";
+    if (id == "gemini-weekly") return "seven_day";
+    if (id == "3p-5h") return "claude_five_hour";
+    if (id == "3p-weekly") return "claude_seven_day";
+    return id ?? "usage";
+}
+
+func report_usage(hex, chat, data) {
+    let groups = data?.groups;
+    if (typeof(groups) != "list") return;
+    for (bucket in groups) {
+        if (typeof(bucket) != "object" || bucket.remaining_fraction == null) continue;
+        let kind = usage_kind_of(bucket.id ?? bucket.group_id ?? bucket.name);
+        let used = 1 - bucket.remaining_fraction;
+        if (used < 0) used = 0;
+        if (used > 1) used = 1;
+        let status = used >= 1 ? "rejected" : used >= 0.9 ? "allowed_warning" : "allowed";
+        let payload = { kind: kind, status: status, used: used, resets: bucket.reset_time ?? 0 };
+        if (chat != null && chat.limit != null) chat.limit(payload);
+        if (hex?.agent_limit != null) hex.agent_limit("antigravity", payload);
+    }
 }
 
 // The models out of what agy models printed, its id then its name on a line, the lines that aren't one left out
@@ -172,10 +262,12 @@ func say_who(hex) {
             icon: "rocket",
             install: "Install it with winget install Google.AntigravityCLI, then run agy once in a terminal to sign in, or say where it is in Antigravity's settings.",
             stdin: true,
+            shared_mcp_config: true,
+            compact: "/compact",
             options: options_now(),
             commands: commands_now(),
             arguments: (prompt, chat) => arguments_for(hex, chat, prompt),
-            message: (text, chat) => message_of(text),
+            message: (text, chat) => message_of(hex, text, chat),
             on_event: (chat, event) => heard(hex, chat, event)
         }
     });
@@ -185,7 +277,6 @@ func say_who(hex) {
 // each on stdin, so it's never given with -p. The hex server goes into the folder's .agents/mcp_config.json first, told
 // which chat it's for. The conversation is gone on with by its id so the chat goes on
 func arguments_for(hex, chat, prompt) {
-    pending[chat.id] = "";
     responded[chat.id] = false;
     // TUI commands reject stream input. Print mode returns a structured result without a model turn.
     if (standalone_command(prompt)) {
@@ -194,11 +285,22 @@ func arguments_for(hex, chat, prompt) {
         if (session != null) { arguments.push("--conversation"); arguments.push(session); }
         return arguments;
     }
-    let folders = hex.workspace();
-    if (len(folders) > 0) {
-        let server = hex.mcp_server(chat);
-        let why = hex.json_set(folders[0] + "/.agents/mcp_config.json", ["mcpServers", hex.setting("server")], { command: server.command, args: server.args });
-        if (why != null) chat.note("couldn't give Antigravity the hex server, " + why);
+    let folders = hex.workspace != null ? (hex.workspace() ?? []) : [];
+    let target_folder = len(chat.folder ?? "") > 0 ? chat.folder : (len(folders) > 0 ? folders[0] : "");
+    if (len(target_folder) > 0) {
+        // Static workspace MCP entry (no per-chat --agent-chat): Hex injects per-process HEX_AGENT_CHAT
+        // and HEX_AGENT_SESSION environment variables so concurrent Antigravity runs never clobber each other.
+        let server = hex.mcp_server();
+        let server_name = hex.setting("server");
+        let config_path = target_folder + "/.agents/mcp_config.json";
+        let wanted = { command: server.command, args: server.args };
+        let current = read_mcp_config(hex, config_path);
+        let servers = current?.mcpServers;
+        let existing = typeof(servers) == "object" ? servers[server_name] : null;
+        if (!same_server(existing, wanted)) {
+            let why = hex.json_set(config_path, ["mcpServers", server_name], wanted);
+            if (why != null) chat.note("couldn't give Antigravity the hex server, " + why);
+        }
     }
     // Headless, agy refuses every MCP call it would have asked about, so the hex server's tools are allowed for this run
     // alone through --settings, never saved into the person's own
@@ -215,10 +317,26 @@ func arguments_for(hex, chat, prompt) {
         arguments.push("--mode");
         arguments.push(mode);
     }
-    let model = option(hex, chat, "model").trim();
+    let model = (option(hex, chat, "model") ?? "").trim();
     if (len(model) > 0) {
         arguments.push("--model");
         arguments.push(model);
+    }
+    let effort = (option(hex, chat, "effort") ?? "").trim();
+    if (len(effort) > 0) {
+        arguments.push("--effort");
+        arguments.push(effort);
+    }
+    if (hex.setting("sandbox") == true && mode != "anything") {
+        arguments.push("--sandbox");
+    }
+    if (chat.private_worktree != true && len(folders) > 1) {
+        let i = 1;
+        while (i < len(folders)) {
+            arguments.push("--add-dir");
+            arguments.push(folders[i]);
+            i = i + 1;
+        }
     }
     let session = chat.session();
     if (session != null) {
@@ -228,10 +346,30 @@ func arguments_for(hex, chat, prompt) {
     return arguments;
 }
 
-// A user's turn as a line of agy's stream-json input
-func message_of(text) {
+let introduced = {};
+
+// A user's turn as a line of agy's stream-json input, with any pasted images attached by file path
+func message_of(hex, text, chat) {
     if (standalone_command(text)) return "";
-    return { event: "user", message: { content: text } };
+    let body = text;
+    if (chat != null && chat.session() == null && introduced[chat.id] != true) {
+        introduced[chat.id] = true;
+        let preamble = "";
+        if (chat.fork_from != null && chat.fork_from() != null) {
+            preamble = preamble + "[Forked from previous Antigravity conversation " + chat.fork_from() + ". Continue from the context provided below.]\n";
+        }
+        if (hex.harness_rules != null && len(hex.harness_rules) > 0) {
+            preamble = preamble + "[Hex Harness Rules] " + hex.harness_rules + "\n";
+        }
+        if (len(preamble) > 0) body = preamble + "\n" + body;
+    }
+    let message = { content: body };
+    if (chat != null && chat.images != null) {
+        let images = chat.images();
+        if (len(images) > 0)
+            message.attachments = images.map(img => ({ path: img.path, media_type: img.media_type }));
+    }
+    return { event: "user", message: message };
 }
 
 // An option of the chat's when it was started with one, the setting otherwise
@@ -251,18 +389,33 @@ func quoted(text) {
     return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
 }
 
-// What the chat has streamed so far, said as one row
-func flush(chat) {
-    let said = pending[chat.id] ?? "";
-    pending[chat.id] = "";
-    if (len(said.trim()) > 0) { chat.text(said); responded[chat.id] = true; }
+func read_mcp_config(hex, path) {
+    if (hex.try_read == null || hex.json_parse == null || !hex.exists(path)) return null;
+    let read = hex.try_read(path);
+    let parsed = read?.text == null ? null : hex.json_parse(read.text);
+    return typeof(parsed) == "object" ? parsed : null;
 }
 
-// How much a model holds, Gemini's million and Claude's two hundred thousand, which agy doesn't say
+func same_list(a, b) {
+    if (typeof(a) != "list" || typeof(b) != "list" || len(a) != len(b)) return false;
+    let i = 0;
+    while (i < len(a)) {
+        if (a[i] != b[i]) return false;
+        i = i + 1;
+    }
+    return true;
+}
+
+func same_server(existing, wanted) {
+    if (typeof(existing) != "object" || typeof(wanted) != "object") return false;
+    return existing.command == wanted.command && same_list(existing.args, wanted.args);
+}
+
+// How much a model holds, Gemini's million, Claude's 200k or 1M, and GPT's 272k
 func window_of(model) {
     let named = (model ?? "").lower();
-    if (named.contains("claude")) return 200000;
-    if (named.contains("gpt")) return 131072;
+    if (named.contains("claude")) return named.contains("[1m]") ? 1000000 : 200000;
+    if (named.contains("gpt")) return 272000;
     return 1048576;
 }
 
@@ -270,11 +423,15 @@ func window_of(model) {
 func heard(hex, chat, line) {
     if (line.event == "init") {
         if (line.conversation_id != null) chat.session(line.conversation_id);
+        if (chat.models != null) chat.models(model_names_now());
         // The model it was told, which its init names, otherwise the one picked for the chat, and with neither it's read
         // from agy's own log once the turn's under way (model_from_log)
         let picked = (chat.option("model") ?? "").trim();
         models[chat.id] = line.init?.model ?? (len(picked) > 0 ? picked : null);
         if (models[chat.id] != null) chat.usage({ model: models[chat.id] });
+    }
+    else if (line.event == "command_result") {
+        if (line.command?.name == "usage") report_usage(hex, chat, line.command.data);
     }
     else if (line.event == "step_update") {
         if (models[chat.id] == null) {
@@ -288,7 +445,6 @@ func heard(hex, chat, line) {
     }
     else if (line.event == "result") {
         let result = line.result ?? {};
-        flush(chat);
         if (responded[chat.id] != true && len(result.response ?? "") > 0) chat.text(result.response);
         if (result.command?.name == "skills") {
             skill_commands = [];
@@ -297,13 +453,19 @@ func heard(hex, chat, line) {
                     skill_commands.push({ name: skill.name, about: skill.description ?? "", hint: "[arguments]" });
             say_who(hex);
         }
+        else if (result.command?.name == "usage") {
+            report_usage(hex, chat, result.command.data);
+        }
         if (result.conversation_id != null) chat.session(result.conversation_id);
         if (result.status == "ERROR" || result.status == "INVALID") trouble(chat, said_of(result.error) ?? "the turn failed", true);
         else if (result.status == "CANCELED" || result.status == "INTERRUPTED") chat.note("the turn was stopped");
+        else if (result.finished_reason == "print_timeout") chat.error("Antigravity reached its print timeout before finishing.");
+        else if (result.finished_reason == "interrupted") chat.note("the turn was stopped");
         // What it wasn't let do, headless having nobody to ask, so the person knows to widen Approvals for it
         let denied = (result.denied_actions ?? []).map(action => action.display_name ?? action.action ?? "something");
         if (len(denied) > 0) chat.note("Antigravity wasn't let do " + denied.join(", ") + ", Approvals in its options lets it");
         chat.done();
+        if (result.command == null) ask_usage(hex);
     }
 }
 
@@ -326,20 +488,29 @@ func model_from_log(hex) {
     return end > 0 ? rest.substring(0, end) : null;
 }
 
-// A step of the turn. What it was asked taken in, its answer in fragments, a tool going and then done by its step's number
+// A step of the turn. What it was asked taken in, its answer streamed live, a tool going and then done by its step's number
 func stepped(chat, step) {
     let kind = step.step_type;
     if (kind == "user_input") {
         if (step.state == "DONE") chat.taken();
     }
+    else if (kind == "thinking" || kind == "thought") {
+        let delta = step.thinking_delta ?? step.thought_delta ?? step.text_delta ?? step.thinking ?? "";
+        if (len(delta) > 0) chat.thinking(delta, true);
+    }
     else if (kind == "agent_response") {
-        if (step.text_delta != null) pending[chat.id] = (pending[chat.id] ?? "") + step.text_delta;
+        let thought = step.thinking_delta ?? step.thought_delta ?? "";
+        if (len(thought) > 0) chat.thinking(thought, true);
+        if (step.text_delta != null && len(step.text_delta) > 0) {
+            chat.text(step.text_delta, true);
+            responded[chat.id] = true;
+        }
         if (step.state == "DONE") {
-            flush(chat);
             // A step's usage is the call it made, its input the context as it stood
             let used = step.usage;
             if (used != null)
-                chat.usage({ input: (used.input_tokens ?? 0) + (used.cache_read_tokens ?? 0), output: used.output_tokens ?? 0,
+                chat.usage({ input: (used.input_tokens ?? 0) + (used.cache_read_tokens ?? 0),
+                    output: (used.output_tokens ?? 0) + (used.thinking_tokens ?? 0),
                     cache_read: used.cache_read_tokens ?? 0, context_limit: window_of(models[chat.id]) });
         }
     }
@@ -347,10 +518,23 @@ func stepped(chat, step) {
         let info = step.tool_info ?? {};
         let id = "step-" + step.step_index;
         let name = tool_name_of(info, step.tool_name);
+        if (name == "update_steps") {
+            if (step.state == "DONE") {
+                let steps = info.parameters?.steps ?? [];
+                if (len(steps) > 0) {
+                    chat.note(steps.map(s => mark_of(s.status) + (s.title ?? s.text ?? "")).join("\n"));
+                    if (chat.plan != null)
+                        chat.plan({ key: id, steps: steps.map(s => ({ text: s.title ?? s.text ?? "", status: s.status })) });
+                }
+            }
+            return;
+        }
+        if (name == "update_focus") {
+            return;
+        }
         // An MCP call's own arguments are what the row shows, not the server and tool they went to
         let input = info.name == "call_mcp_tool" ? (info.parameters?.Arguments ?? {}) : (info.parameters ?? {});
         if (step.state == "ACTIVE") {
-            flush(chat);
             chat.tool(id, name, input);
         }
         else if (step.state == "DONE" || step.state == "ERROR") {
@@ -360,6 +544,14 @@ func stepped(chat, step) {
             else chat.tool_done(id, true, text_of(info.output));
         }
     }
+}
+
+func mark_of(status) {
+    if (status == "done" || status == "completed") return "[x] ";
+    if (status == "in_progress") return "[~] ";
+    if (status == "skipped") return "[-] ";
+    if (status == "failed") return "[!] ";
+    return "[ ] ";
 }
 
 // A tool's name as the panel shows it, an MCP call by the server and tool it went to (mcp__hex__hex_read) so Hex's own
@@ -411,4 +603,23 @@ func connect(hex) {
         return;
     }
     hex.notify("Antigravity started in " + folders[0] + " has Hex's tools now");
+}
+
+// The block about the tools in the folder's AGENTS.md, put in place of the one there or added at the end
+func teach(hex) {
+    let folders = hex.workspace();
+    if (len(folders) == 0) {
+        hex.say("open a folder first");
+        return;
+    }
+    let file = folders[0] + "/AGENTS.md";
+    let text = hex.exists(file) ? hex.read(file) : "";
+    let block = teach_start + "\n" + teaching + teach_end;
+    let from = text.index_of(teach_start);
+    let to = text.index_of(teach_end);
+    if (from >= 0 && to > from) text = text.substring(0, from) + block + text.substring(to + len(teach_end));
+    else if (len(text) == 0) text = block + "\n";
+    else text = text.trim_end() + "\n\n" + block + "\n";
+    hex.write(file, text);
+    hex.notify("AGENTS.md says how to use Hex's tools now");
 }

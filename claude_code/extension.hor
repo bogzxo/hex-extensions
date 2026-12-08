@@ -6,7 +6,7 @@
 let extension = {
     name: "Claude Code",
     description: "Claude Code connected to Hex, finding code through Hex's index instead of grep and whole files.",
-    version: "1.12.1",
+    version: "1.14.0",
     author: "bogz",
     settings: {
         budget: { title: "Answer size", about: "The most characters a harness answer is for Claude Code when it doesn't say, about four to a token.", kind: "number", least: 1000, most: 60000, step: 1000, default: 8000 },
@@ -14,8 +14,9 @@ let extension = {
         program: { title: "Program", about: "The claude Hex runs from the Agents panel, a name on PATH or a whole path.", kind: "text", default: "claude" },
         model: { title: "Model", about: "The model it asks for, sonnet, opus or a whole name (claude-fable-5-2 for Fable), its own default when empty.", kind: "text", default: "" },
         permission_mode: { title: "Permissions", about: "What it may do without asking, since nobody's there to be asked in the panel.", kind: "choice",
-            choices: ["acceptEdits", "default", "plan", "bypassPermissions"], labels: ["Edits accepted", "Ask (refused)", "Plan only", "Anything"],
-            help: ["Changes files, runs only what's allowed.", "Anything that would ask is refused.", "Reads and plans, changes nothing.", "Runs anything at all, careful."], default: "acceptEdits" },
+            choices: ["acceptEdits", "auto", "dontAsk", "default", "plan", "bypassPermissions"],
+            labels: ["Edits accepted", "Auto (classifier)", "Allowed tools only", "Ask (refused)", "Plan only", "Anything"],
+            help: ["Changes files, runs only what's allowed.", "Classifier reviews actions automatically, safe ones run.", "Runs allowed tools and reads, denies anything else without asking.", "Anything that would ask is refused.", "Reads and plans, changes nothing.", "Runs anything at all, careful."], default: "acceptEdits" },
         effort: { title: "Effort", about: "How hard it thinks, its own default when empty.", kind: "choice",
             choices: ["", "low", "medium", "high", "xhigh", "max"], labels: ["Default", "Low", "Medium", "High", "Extra high", "Max"], default: "" },
         fallback_model: { title: "Fallback model", about: "The model it falls back on while the one asked for is overloaded, a comma between several, none when empty.", kind: "text", default: "" },
@@ -36,13 +37,15 @@ let instructions = "Find code through Hex before grep or reading whole files. he
 // What the Agents panel offers over its box for Claude Code, each kept in the setting of its id
 let options = [
     { id: "model", title: "Model", icon: "sparkle", choices: [
-        { value: "", label: "Default model" }, { value: "opus", label: "Opus" }, { value: "sonnet", label: "Sonnet" }, { value: "haiku", label: "Haiku" },
-        { value: "claude-fable-5-2", label: "Fable" }] },
+        { value: "", label: "Default model" }, { value: "opus", label: "Opus 5.5" }, { value: "sonnet", label: "Sonnet 5.5" },
+        { value: "fable", label: "Fable 5.2" }, { value: "haiku", label: "Haiku 5.5" },
+        { value: "opus[1m]", label: "Opus (1M context)" }, { value: "sonnet[1m]", label: "Sonnet (1M context)" }] },
     { id: "effort", title: "Effort", icon: "lightbulb", choices: [
         { value: "", label: "Default effort" }, { value: "low", label: "Low" }, { value: "medium", label: "Medium" }, { value: "high", label: "High" },
         { value: "xhigh", label: "Extra high" }, { value: "max", label: "Max" }] },
     { id: "permission_mode", title: "Permissions", icon: "shield", choices: [
-        { value: "acceptEdits", label: "Edits allowed" }, { value: "default", label: "Ask first" }, { value: "plan", label: "Plan only" }, { value: "bypassPermissions", label: "Anything" }] }
+        { value: "acceptEdits", label: "Edits allowed" }, { value: "auto", label: "Auto (classifier)" }, { value: "dontAsk", label: "Allowed tools only" },
+        { value: "default", label: "Ask first" }, { value: "plan", label: "Plan only" }, { value: "bypassPermissions", label: "Anything" }] }
 ];
 
 // The block it writes into CLAUDE.md, between markers so it's found and put right again rather than written twice
@@ -158,18 +161,39 @@ func say_who(hex) {
 // rather than refused because nobody is at its own prompt
 func arguments_for(hex, chat) {
     introduce[chat.id] = true;
+    let folders = hex.workspace == null ? [] : (hex.workspace() ?? []);
     let config = hex.temp + "/claude-mcp-" + chat.id + ".json";
     hex.json_set(config, ["mcpServers", "hex"], hex.mcp_server(chat));
-    let arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--replay-user-messages", "--verbose", "--mcp-config", config, "--permission-mode", option(hex, chat, "permission_mode"), "--permission-prompt-tool", "stdio"];
+    let arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--forward-subagent-text", "--replay-user-messages", "--verbose", "--mcp-config", config, "--permission-mode", option(hex, chat, "permission_mode"), "--permission-prompt-tool", "stdio"];
+    if (!chat.private_worktree && len(folders) > 1) {
+        arguments.push("--add-dir");
+        let first = true;
+        for (folder in folders) {
+            if (first) { first = false; continue; }
+            arguments.push(folder);
+        }
+    }
     // Shared, the config says every server it gets and it starts no other: the user's own as Claude Code would have
     // started them, and not the plugins' (the dotnet kit's Roslyn navigator loading the whole solution for every agent).
     // Their skills and agents stay, those aren't servers. The plugins that are only language servers are switched off
     // in the chat's settings below, Hex runs those once for everybody
     let shared = (hex.setting("servers") ?? "shared") == "shared" && hex.claude_servers != null;
     if (shared) {
-        let folders = hex.workspace();
-        let own = hex.claude_servers(len(folders) > 0 ? folders[0] : "");
-        for (name in keys(own)) hex.json_set(config, ["mcpServers", name], own[name]);
+        let seen = {};
+        if (len(folders) == 0) {
+            let own = hex.claude_servers("");
+            for (name in keys(own)) hex.json_set(config, ["mcpServers", name], own[name]);
+        } else {
+            for (folder in folders) {
+                let own = hex.claude_servers(folder);
+                for (name in keys(own)) {
+                    if (seen[name] != true) {
+                        seen[name] = true;
+                        hex.json_set(config, ["mcpServers", name], own[name]);
+                    }
+                }
+            }
+        }
         // The dotnet kit's Roslyn navigator, which --strict-mcp-config would otherwise leave out, one process for the
         // worktree's agents in Hex rather than a gigabyte for each (null when it isn't on the PATH)
         if (hex.claude_plugin != null && hex.claude_plugin("dotnet-claude-kit")) {
@@ -206,7 +230,7 @@ func arguments_for(hex, chat) {
     let guard = hex.setting("harness_guard") ?? "strict";
     if ((guard != "off" || chat.private_worktree) && hex.harness_rules != null && hex.executable != null) {
         let hook = "\"" + hex.executable.replace("\\", "/") + "\" --harness-hook --guard " + guard;
-        for (folder in hex.workspace()) hook = hook + " --folder \"" + folder.replace("\\", "/") + "\"";
+        for (folder in folders) hook = hook + " --folder \"" + folder.replace("\\", "/") + "\"";
         if (chat.private_worktree)
             hook = hook + " --agent-chat " + chat.id + " --private-root \"" + chat.folder.replace("\\", "/") + "\"";
         hex.json_set(settings, ["hooks"], { PreToolUse: [{ matcher: "Bash|Grep|Glob|PowerShell|Read|Edit|MultiEdit|Write|NotebookEdit", hooks: [{ type: "command", command: hook, timeout: chat.private_worktree ? 60 : 10 }] }] });
@@ -251,8 +275,13 @@ func arguments_for(hex, chat) {
         arguments.push("--max-budget-usd");
         arguments.push("" + budget);
     }
+    let fork = chat.fork_from != null ? chat.fork_from() : null;
     let session = chat.session();
-    if (session != null) {
+    if (fork != null) {
+        arguments.push("--resume");
+        arguments.push(fork);
+        arguments.push("--fork-session");
+    } else if (session != null) {
         arguments.push("--resume");
         arguments.push(session);
     }
@@ -356,6 +385,7 @@ func leave_given(chat, id, input, allowed, message) {
 // A message for claude's stdin, what somebody asked as a user's turn of stream-json, with the pictures pasted into it
 // in front as image blocks so it sees them as it reads the words. A Hex without chat.images has none to give
 func message_of(text, chat) {
+    if (chat?.models != null && len(discovered.model_names) > 0) chat.models(discovered.model_names);
     let message = user_message_of(text, chat);
     // The first message of a run goes with the handshake an SDK starts with, whose answer says its models and commands
     if (chat != null && introduce[chat.id] == true) {
@@ -369,14 +399,22 @@ func message_of(text, chat) {
 let introduce = {};
 
 // What it said of itself the last time it was asked, its models for the picker and its slash commands
-let discovered = { models: [], commands: [], said: "" };
+let discovered = { models: [], model_names: [], commands: [], said: "" };
 
 // The answer to the handshake, its models in the picker by the names it gives them (Hex told again only when they changed)
 func introduced(chat, said) {
     let models = [];
+    let model_names = [];
     for (model in said.models ?? []) {
         if (model.value == null) continue;
-        models.push({ value: model.value == "default" ? "" : model.value, label: model.displayName ?? model.value, help: model.description });
+        let displayName = model.displayName ?? model.value;
+        models.push({ value: model.value == "default" ? "" : model.value, label: displayName, help: model.description, efforts: model.supportedEffortLevels ?? [] });
+        model_names.push({ id: model.value, name: displayName });
+        if (model.resolvedModel != null) model_names.push({ id: model.resolvedModel, name: displayName });
+    }
+    if (len(model_names) > 0) {
+        discovered.model_names = model_names;
+        if (chat != null && chat.models != null) chat.models(model_names);
     }
     let commands = discovered.commands;
     if (said.commands != null) {
@@ -425,11 +463,20 @@ func interrupt_of(chat) {
 func user_message_of(text, chat) {
     let content = [];
     if (chat != null && chat.images != null) {
-        for (image in chat.images()) content.push({ type: "image", source: { type: "base64", media_type: image.media_type, data: image.data } });
+        for (image in chat.images()) {
+            if (image.media_type == "application/pdf")
+                content.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: image.data } });
+            else
+                content.push({ type: "image", source: { type: "base64", media_type: image.media_type, data: image.data } });
+        }
     }
     content.push({ type: "text", text: text });
     return { type: "user", message: { role: "user", content: content } };
 }
+
+// Per-chat flags for whether text or thinking deltas have already been streamed for the current assistant block
+let streamed_text = {};
+let streamed_thinking = {};
 
 // A line of claude's stream-json, what it says on the panel's rows
 func heard(chat, event) {
@@ -461,6 +508,21 @@ func heard(chat, event) {
         }
         return;
     }
+    if (event.type == "stream_event") {
+        if (parent == null) {
+            let raw = event.event ?? {};
+            if (raw.type == "content_block_delta") {
+                if (raw.delta?.type == "text_delta" && len(raw.delta.text ?? "") > 0) {
+                    chat.text(raw.delta.text, true);
+                    streamed_text[chat.id] = true;
+                } else if (raw.delta?.type == "thinking_delta" && len(raw.delta.thinking ?? "") > 0) {
+                    chat.thinking(raw.delta.thinking, true);
+                    streamed_thinking[chat.id] = true;
+                }
+            }
+        }
+        return;
+    }
     if (event.type == "system" && event.subtype == "init") {
         chat.session(event.session_id);
         // How much context the model has is only said as a turn ends, so a long first turn (a coordinator waiting on
@@ -487,22 +549,23 @@ func heard(chat, event) {
     // Where it stands against the plan's limits, said once a turn. The window that's binding when it's warned or
     // refused, the fullest of them otherwise, since that's the one that runs out first
     if (event.type == "rate_limit_event") {
-        if (chat.limit != null) {
-            // Every window it said, the session's and the week's each with its own bar, the binding one last so it's
-            // the one the chat goes by
-            let info = event.rate_limit_info ?? {};
-            let binding = limit_of(info);
-            let windows = info.unifiedWindows;
-            if (windows != null) {
-                for (name in keys(windows)) {
-                    if (name != binding.kind) {
-                        let window = windows[name];
-                        chat.limit({ kind: name, status: window?.status ?? "allowed", used: window?.utilization ?? -1, resets: window?.resetsAt ?? 0, message: null });
-                    }
+        // Every window it said, the session's and the week's each with its own bar, the binding one last so it's
+        // the one the chat goes by
+        let info = event.rate_limit_info ?? {};
+        let binding = limit_of(info);
+        let windows = info.unifiedWindows;
+        if (windows != null) {
+            for (name in keys(windows)) {
+                if (name != binding.kind) {
+                    let window = windows[name];
+                    let entry = { kind: name, status: window?.status ?? "allowed", used: window?.utilization ?? -1, resets: window?.resetsAt ?? 0, message: null };
+                    if (chat.limit != null) chat.limit(entry);
+                    if (hex_of.hex?.agent_limit != null) hex_of.hex.agent_limit("claude_code", entry);
                 }
             }
-            chat.limit(binding);
         }
+        if (chat.limit != null) chat.limit(binding);
+        if (hex_of.hex?.agent_limit != null) hex_of.hex.agent_limit("claude_code", binding);
         return;
     }
     if (event.type == "assistant") {
@@ -511,8 +574,12 @@ func heard(chat, event) {
         if (call != null)
             chat.usage({ context: (call.input_tokens ?? 0) + (call.cache_read_input_tokens ?? 0) + (call.cache_creation_input_tokens ?? 0) });
         for (part in event.message?.content ?? []) {
-            if (part.type == "text") chat.text(part.text);
-            else if (part.type == "thinking") chat.thinking(part.thinking);
+            if (part.type == "text") {
+                if (streamed_text[chat.id] != true) chat.text(part.text);
+            }
+            else if (part.type == "thinking") {
+                if (streamed_thinking[chat.id] != true) chat.thinking(part.thinking);
+            }
             else if (part.type == "tool_use" && part.name == "TodoWrite") {
                 // Its to-do list as a checklist row, as Codex's is, rather than a tool row of JSON
                 todos[part.id] = true;
@@ -523,6 +590,8 @@ func heard(chat, event) {
             }
             else if (part.type == "tool_use") chat.tool(part.id, part.name, part.input);
         }
+        streamed_text[chat.id] = false;
+        streamed_thinking[chat.id] = false;
         return;
     }
     if (event.type == "user") {
@@ -556,6 +625,8 @@ func heard(chat, event) {
         return;
     }
     if (event.type == "result") {
+        streamed_text[chat.id] = false;
+        streamed_thinking[chat.id] = false;
         chat.session(event.session_id);
         let used = event.usage ?? {};
         chat.usage({ input: (used.input_tokens ?? 0) + (used.cache_read_input_tokens ?? 0) + (used.cache_creation_input_tokens ?? 0), output: used.output_tokens ?? 0, cost: event.total_cost_usd ?? 0,
@@ -633,8 +704,11 @@ func known_window(model) {
     if (windows.known == null) windows.known = read_cache(hex_of.hex, windows_file()) ?? {};
     let seen = windows.known[model];
     let window = typeof(seen) == "number" ? seen : 0;
-    // A model asked for with [1m] has a million tokens whether or not it was seen before
-    if (window == 0 && model.contains("[1m]")) window = 1000000;
+    if (window == 0) {
+        let lower = model.lower();
+        if (lower.contains("[1m]")) return 1000000;
+        if (lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("haiku") || lower.contains("fable") || lower.contains("mythos")) return 200000;
+    }
     return window;
 }
 

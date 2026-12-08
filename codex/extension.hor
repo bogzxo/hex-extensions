@@ -6,14 +6,19 @@
 let extension = {
     name: "Codex",
     description: "Codex connected to Hex and run from the Agents panel, finding code through Hex's index instead of rg and whole files.",
-    version: "1.9.1",
+    version: "1.11.0",
     author: "bogz",
     settings: {
         budget: { title: "Answer size", about: "The most characters a harness answer is for Codex when it doesn't say, about four to a token.", kind: "number", least: 1000, most: 60000, step: 1000, default: 6000 },
         program: { title: "Program", about: "The codex Hex runs from the Agents panel, a name on PATH or a whole path.", kind: "text", default: "codex" },
-        model: { title: "Model", about: "The model it asks for, such as gpt-6.1-sol, its own default when empty.", kind: "text", default: "" },
+        model: { title: "Model", about: "The model it asks for, such as gpt-6.2-sol, its own default when empty.", kind: "text", default: "" },
         effort: { title: "Reasoning", about: "How hard it thinks, its own default when empty.", kind: "choice",
-            choices: ["", "low", "medium", "high", "xhigh", "max"], labels: ["Default", "Low", "Medium", "High", "Extra high", "Max"], default: "" },
+            choices: ["", "low", "medium", "high", "xhigh", "max", "ultra"], labels: ["Default", "Low", "Medium", "High", "Extra high", "Max", "Ultra"], default: "" },
+        approval_policy: { title: "Approvals", about: "How Codex handles commands and file changes.", kind: "choice",
+            choices: ["auto", "ask", "guardian", "never"], labels: ["Sandbox auto", "Ask first", "Guardian review", "Never ask"],
+            help: ["Runs sandboxed commands without asking, workspace reads turned back to Hex's tools.", "Asks in the chat before running commands or changing files.", "Routes approvals through Codex's guardian auto-reviewer.", "Never asks for approval, careful."], default: "auto" },
+        service_tier: { title: "Speed", about: "Processing tier for Codex turns.", kind: "choice",
+            choices: ["", "fast"], labels: ["Standard", "Fast"], default: "" },
         sandbox: { title: "Sandbox", about: "What the commands it runs may touch.", kind: "choice",
             choices: ["workspace-write", "read-only", "danger-full-access"], labels: ["The workspace", "Read only", "Everything"],
             help: ["Writes in the workspace, reads anywhere.", "Reads, writes nothing.", "No sandbox at all, careful."], default: "workspace-write" }
@@ -57,29 +62,43 @@ func options_for(hex) {
         for (model in cached) {
             if (typeof(model) != "object" || model.visibility != "list" || typeof(model.slug) != "text") continue;
             let name = typeof(model.display_name) == "text" ? model.display_name : model.slug;
-            models.push({ value: model.slug, label: name });
+            let levels = model.supported_reasoning_levels;
+            let model_efforts = [];
+            if (typeof(levels) == "list") {
+                for (level in levels) if (typeof(level) == "object" && typeof(level.effort) == "text") {
+                    seen.push(level.effort);
+                    if (!model_efforts.contains(level.effort)) model_efforts.push(level.effort);
+                }
+            }
+            let choice = { value: model.slug, label: name };
+            if (len(model_efforts) > 0) choice.efforts = model_efforts;
+            models.push(choice);
             if (name != model.slug) model_names.list.push({ id: model.slug, name: name });
             windows[model.slug] = typeof(model.context_window) == "number" ? model.context_window : 0;
-            let levels = model.supported_reasoning_levels;
-            if (typeof(levels) == "list") {
-                for (level in levels) if (typeof(level) == "object" && typeof(level.effort) == "text") seen.push(level.effort);
-            }
         }
     }
     // What it said itself over its cache file, once a run has asked it
     if (len(listed_models.list) > 0) {
         models = [{ value: "", label: "Default model" }];
-        for (model in listed_models.list) models.push(model);
+        for (model in listed_models.list) {
+            models.push(model);
+            if (typeof(model.efforts) == "list") {
+                for (eff in model.efforts) if (typeof(eff) == "text") seen.push(eff);
+            }
+        }
     }
     if (len(models) == 1) {
-        for (slug in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"]) models.push({ value: slug, label: slug });
-        seen = ["low", "medium", "high", "xhigh", "max"];
+        for (slug in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"]) models.push({ value: slug, label: slug });
+        seen = ["low", "medium", "high", "xhigh", "max", "ultra"];
     }
     for (level in known) if (seen.contains(level)) efforts.push({ value: level, label: names[level] });
     for (level in seen) if (!known.contains(level) && !efforts.map(each => each.value).contains(level)) efforts.push({ value: level, label: level });
     return [
         { id: "model", title: "Model", icon: "sparkle", choices: models },
         { id: "effort", title: "Reasoning", icon: "lightbulb", choices: efforts },
+        { id: "approval_policy", title: "Approvals", icon: "shield", choices: [
+            { value: "auto", label: "Sandbox auto" }, { value: "ask", label: "Ask first" },
+            { value: "guardian", label: "Guardian review" }, { value: "never", label: "Never ask" }] },
         { id: "sandbox", title: "Sandbox", icon: "shield", choices: [
             { value: "workspace-write", label: "Workspace" }, { value: "read-only", label: "Read only" }, { value: "danger-full-access", label: "Everything" }] }
     ];
@@ -144,6 +163,8 @@ func commands_now() {
     let commands = [
         { name: "compact", about: "Summarize this thread to free context." },
         { name: "review", about: "Review uncommitted changes, or follow custom review instructions.", hint: "[instructions]" },
+        { name: "plan", about: "Ask Codex to plan changes before editing.", hint: "[request]" },
+        { name: "fast", about: "Run this turn on Codex's fast service tier.", hint: "[request]" },
         { name: "skills", about: "Refresh and list the skills available in this workspace." },
         { name: "mcp", about: "List the connected MCP servers and their authentication status." }
     ];
@@ -183,7 +204,7 @@ func start_requested(chat, said) {
     if (said.ready != true || said.sent == true) return;
     let command = said.command;
     if (command?.name == "skills" || command?.name == "mcp") return;
-    if (command != null && command.name != "compact" && command.name != "review" && said.skills_ready != true) return;
+    if (command != null && command.name != "compact" && command.name != "review" && command.name != "plan" && command.name != "fast" && said.skills_ready != true) return;
     said.sent = true;
     if (command?.name == "compact") {
         if (len(command.arguments) > 0) { chat.error("/compact does not take arguments in Codex."); chat.done(); return; }
@@ -196,7 +217,21 @@ func start_requested(chat, said) {
         return;
     }
     let input = input_of(said.prompt ?? "", said.images);
-    if (command != null) {
+    let fast_turn = false;
+    if (command?.name == "plan") {
+        let request = len(command.arguments) > 0 ? "Plan the following without editing files yet:\n\n" + command.arguments : "Plan the next steps without editing files yet.";
+        input = input_of(request, said.images);
+    }
+    else if (command?.name == "fast") {
+        if (len(command.arguments) == 0) {
+            chat.note("Use /fast <request> to run a turn on Codex's fast tier, or set Speed to Fast in Codex settings.");
+            chat.done();
+            return;
+        }
+        input = input_of(command.arguments, said.images);
+        fast_turn = true;
+    }
+    else if (command != null) {
         let found = said.skills.filter(skill => skill.name.lower() == command.name);
         if (len(found) == 0) { chat.error("Unknown or unavailable Codex command /" + command.name + ". Use /skills to refresh the list."); chat.done(); return; }
         let skill = found[0];
@@ -207,6 +242,14 @@ func start_requested(chat, said) {
     let turn = { threadId: said.thread, input: input, model: model_of(hex_of.hex, chat) };
     let effort = option(hex_of.hex, chat, "effort") ?? "";
     if (len(effort) > 0) turn.effort = effort;
+    let approval_mode = option(hex_of.hex, chat, "approval_policy") ?? "auto";
+    if (approval_mode == "guardian") turn.approvalsReviewer = "auto_review";
+    let tier = option(hex_of.hex, chat, "service_tier") ?? "";
+    if (fast_turn || tier == "fast") turn.serviceTier = "fast";
+    let folders = workspace_folders(hex_of.hex, chat);
+    if (chat.private_worktree != true && len(folders) > 1 && option(hex_of.hex, chat, "sandbox") == "workspace-write") {
+        turn.sandboxPolicy = { type: "workspaceWrite", writableRoots: folders };
+    }
     chat.write({ id: 3, method: "turn/start", params: turn });
 }
 
@@ -240,6 +283,21 @@ func option(hex, chat, id) {
     return chat.option(id) ?? hex.setting(id);
 }
 
+// The workspace folders for this chat, or its own folder alone when running in a private worktree
+func workspace_folders(hex, chat) {
+    if (chat.private_worktree == true) return chat.folder != null ? [chat.folder] : [];
+    let folders = hex?.workspace != null ? (hex.workspace() ?? []) : [];
+    if (len(folders) > 0) return folders;
+    return chat.folder != null ? [chat.folder] : [];
+}
+
+// The approvalPolicy sent to the app-server; untrusted lets Hex check workspace reads and ask when requested
+func policy_for(hex, chat) {
+    let mode = option(hex, chat, "approval_policy") ?? "auto";
+    if (mode == "never") return "never";
+    return "untrusted";
+}
+
 // Where each chat's conversation with its app-server is, by the chat. Started again with each turn's process: the thread
 // it's in, the turn going on, the number of the next request, what it's to be asked once its thread is ready, the
 // tokens it had said by the last count so each count adds only what's new, and how many messages it's taken in
@@ -248,7 +306,7 @@ let conversations = {};
 func conversation_of(chat, fresh) {
     let said = conversations[chat.id];
     if (said == null || fresh) {
-        said = { thread: chat.session(), turn: null, next: 10, prompt: null, images: [], input: 0, output: 0, cached: 0, taken: 0, steers: {}, skills: [], skills_ready: false, ready: false, sent: false, command: null };
+        said = { thread: chat.session(), turn: null, next: 10, prompt: null, images: [], input: 0, output: 0, cached: 0, taken: 0, steers: {}, skills: [], skills_ready: false, ready: false, sent: false, command: null, streamed_text: {}, streamed_reasoning: {}, pending_requests: {} };
         conversations[chat.id] = said;
     }
     return said;
@@ -265,12 +323,19 @@ func models_listed(chat, data) {
         let id = model.model ?? model.id;
         if (id == null || model.hidden == true) continue;
         let name = model.displayName ?? id;
-        models.push({ value: id, label: name, help: model.description });
+        let model_efforts = [];
+        for (level in model.supportedReasoningEfforts ?? model.supported_reasoning_levels ?? []) {
+            let eff = typeof(level) == "object" ? (level.reasoningEffort ?? level.effort) : (typeof(level) == "text" ? level : null);
+            if (typeof(eff) == "text" && !model_efforts.contains(eff)) model_efforts.push(eff);
+        }
+        let choice = { value: id, label: name, help: model.description };
+        if (len(model_efforts) > 0) choice.efforts = model_efforts;
+        models.push(choice);
         if (name != id) names.push({ id: id, name: name });
     }
     if (len(models) == 0) return;
     if (chat.models != null) chat.models(names);
-    let key = models.map(each => each.value + "=" + each.label).join("|");
+    let key = models.map(each => each.value + "=" + each.label + "=" + (each.efforts ?? []).join(",")).join("|");
     if (key == listed_models.said) return;
     listed_models.said = key;
     listed_models.list = models;
@@ -310,15 +375,33 @@ func message_of(hex, text, chat) {
     // /compact sums up the thread's context once it's taken up, in place of a turn
     said.compact = text.trim() == "/compact" && said.thread != null;
     let rules = (hex.harness_rules ?? "") + "\n" + (hex.plan_rules != null ? hex.plan_rules + "\n" : "") + instructions;
-    let thread = said.thread != null
-        ? { id: 2, method: "thread/resume", params: { threadId: said.thread, approvalPolicy: "untrusted", sandbox: option(hex, chat, "sandbox"), developerInstructions: rules, excludeTurns: true } }
-        : { id: 2, method: "thread/start", params: { approvalPolicy: "untrusted", sandbox: option(hex, chat, "sandbox"), cwd: chat.folder, developerInstructions: rules, model: model_of(hex, chat), ephemeral: false } };
+    let policy = policy_for(hex, chat);
+    let approval_mode = option(hex, chat, "approval_policy") ?? "auto";
+    let folders = workspace_folders(hex, chat);
+    let fork_id = said.thread == null && chat.fork_from != null ? chat.fork_from() : null;
+    let thread = null;
+    if (fork_id != null) {
+        let fork_params = { threadId: fork_id, cwd: chat.folder, developerInstructions: rules, sandbox: option(hex, chat, "sandbox"), approvalPolicy: policy };
+        if (approval_mode == "guardian") fork_params.approvalsReviewer = "auto_review";
+        thread = { id: 2, method: "thread/fork", params: fork_params };
+    }
+    else if (said.thread != null) {
+        let resume_params = { threadId: said.thread, approvalPolicy: policy, sandbox: option(hex, chat, "sandbox"), developerInstructions: rules, excludeTurns: true };
+        if (approval_mode == "guardian") resume_params.approvalsReviewer = "auto_review";
+        thread = { id: 2, method: "thread/resume", params: resume_params };
+    }
+    else {
+        let start_params = { approvalPolicy: policy, sandbox: option(hex, chat, "sandbox"), cwd: chat.folder, developerInstructions: rules, model: model_of(hex, chat), ephemeral: false };
+        if (approval_mode == "guardian") start_params.approvalsReviewer = "auto_review";
+        thread = { id: 2, method: "thread/start", params: start_params };
+    }
     let opening = [
         { id: 1, method: "initialize", params: { clientInfo: { name: "hex", title: "Hex", version: "1" }, capabilities: { experimentalApi: true } } },
         { method: "initialized" },
         // Its models as it has them now, the picker and their names put right by the answer (heard)
         { id: 4, method: "model/list", params: {} },
-        { id: 5, method: "skills/list", params: { cwds: [chat.folder], forceReload: true } }
+        { id: 5, method: "skills/list", params: { cwds: folders, forceReload: true } },
+        { id: 7, method: "account/rateLimits/read", params: {} }
     ];
     if (said.command?.name == "mcp") opening.push({ id: 6, method: "mcpServerStatus/list", params: {} });
     else if (said.command?.name != "skills") opening.push(thread);
@@ -352,7 +435,35 @@ func heard(chat, event) {
     let params = event.params ?? {};
     let method = event.method;
     if (method == "item/started") started(chat, said, params.item);
-    else if (method == "item/completed") completed(chat, params.item);
+    else if (method == "item/completed") completed(chat, said, params.item);
+    else if (method == "item/agentMessage/delta") {
+        let delta = params.delta ?? "";
+        if (len(delta) > 0) {
+            if (params.itemId != null) said.streamed_text[params.itemId] = true;
+            chat.text(delta, true);
+        }
+    }
+    else if (method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta") {
+        let delta = params.delta ?? "";
+        if (len(delta) > 0) {
+            if (params.itemId != null) said.streamed_reasoning[params.itemId] = true;
+            chat.thinking(delta, true);
+        }
+    }
+    else if (method == "item/mcpToolCall/progress") {
+        if (chat.progress != null && params.message != null) chat.progress(params.itemId, params.message);
+    }
+    else if (method == "model/rerouted") {
+        if (params.toModel != null) chat.usage({ model: params.toModel });
+    }
+    else if (method == "serverRequest/resolved") {
+        let key = "req_" + params.requestId;
+        let withdraw = said.pending_requests[key];
+        if (withdraw != null) {
+            said.pending_requests[key] = null;
+            withdraw();
+        }
+    }
     else if (method == "turn/completed") {
         said.turn = null;
         let turn = params.turn ?? {};
@@ -397,6 +508,7 @@ func answered(chat, said, event) {
         return;
     }
     if (event.error != null) {
+        if (event.id == 7) return;
         if (event.id == 5) {
             said.skills_ready = true;
             if (said.command?.name == "skills") { chat.error(event.error.message ?? "Skills are unavailable."); chat.done(); }
@@ -409,6 +521,10 @@ func answered(chat, said, event) {
         return;
     }
     let result = event.result ?? {};
+    if (event.id == 7) {
+        limits_said(chat, result.rateLimits ?? result);
+        return;
+    }
     if (event.id == 4) {
         models_listed(chat, result.data ?? []);
         return;
@@ -429,19 +545,105 @@ func answered(chat, said, event) {
     else if (event.id == 3) said.turn = result.turn?.id;
 }
 
-// Something the app-server asks Hex, a command to run or a file to change. A read or a search of the workspace by the
-// shell is declined so it goes to the hex tools instead, anything else let through, Hex having the person's word
-// already in the sandbox it was started with
+// Something the app-server asks Hex, a command to run, a file to change, extra permissions, or a question for the user.
+// A read or a search of the workspace by the shell is always declined so it goes to the hex tools instead; when Approvals
+// is "ask" the rest are shown as cards in the chat, otherwise accepted as before
 func asked(chat, said, event) {
     let params = event.params ?? {};
-    if (event.method == "item/commandExecution/requestApproval") {
-        let instead = hex_of.hex?.harness_check != null ? hex_of.hex.harness_check(script_of(params.command ?? "")) : null;
-        if (instead != null) chat.note("$(shield) Turned back to Hex's tools: " + script_of(params.command ?? "") + ", " + instead);
-        chat.write({ id: event.id, result: { decision: instead != null ? "decline" : "accept" } });
+    if (event.method == "item/tool/requestUserInput") {
+        asked_user_input(chat, said, event);
+        return;
     }
-    else if (event.method == "item/fileChange/requestApproval") chat.write({ id: event.id, result: { decision: "accept" } });
+    let policy = hex_of.hex != null ? (option(hex_of.hex, chat, "approval_policy") ?? "auto") : "auto";
+    let req_key = "req_" + event.id;
+    if (event.method == "item/commandExecution/requestApproval" || event.method == "execCommandApproval") {
+        let cmd = script_of(params.command ?? "");
+        let instead = hex_of.hex?.harness_check != null ? hex_of.hex.harness_check(cmd) : null;
+        if (instead != null) {
+            chat.note("$(shield) Turned back to Hex's tools: " + cmd + ", " + instead);
+            chat.write({ id: event.id, result: { decision: "decline" } });
+            return;
+        }
+        if (policy == "ask" && chat.approval != null) {
+            let detail = len(cmd) > 0 ? cmd : (params.reason ?? "");
+            said.pending_requests[req_key] = chat.approval("Codex wants to run a command", detail, allowed => {
+                said.pending_requests[req_key] = null;
+                chat.write({ id: event.id, result: { decision: allowed ? "accept" : "decline" } });
+            });
+            return;
+        }
+        chat.write({ id: event.id, result: { decision: "accept" } });
+    }
+    else if (event.method == "item/fileChange/requestApproval" || event.method == "applyPatchApproval") {
+        if (policy == "ask" && chat.approval != null) {
+            let detail = params.reason ?? params.grantRoot ?? "";
+            said.pending_requests[req_key] = chat.approval("Codex wants to edit files", detail, allowed => {
+                said.pending_requests[req_key] = null;
+                chat.write({ id: event.id, result: { decision: allowed ? "accept" : "decline" } });
+            });
+            return;
+        }
+        chat.write({ id: event.id, result: { decision: "accept" } });
+    }
+    else if (event.method == "item/permissions/requestApproval") {
+        if (policy == "ask" && chat.approval != null) {
+            let detail = params.reason ?? "";
+            said.pending_requests[req_key] = chat.approval("Codex wants extra permissions", detail, allowed => {
+                said.pending_requests[req_key] = null;
+                chat.write({ id: event.id, result: { permissions: allowed ? (params.permissions ?? {}) : {} } });
+            });
+            return;
+        }
+        chat.write({ id: event.id, result: { permissions: params.permissions ?? {} } });
+    }
     else if (event.method == "mcpServer/elicitation/request") chat.write({ id: event.id, result: { action: "accept" } });
     else chat.write({ id: event.id, error: { code: -32601, message: "Hex doesn't answer " + event.method } });
+}
+
+// Structured questions from Codex, shown as interactive cards in the chat and answered together once all are filled in
+func asked_user_input(chat, said, event) {
+    let params = event.params ?? {};
+    let questions = params.questions ?? [];
+    if (chat.question == null || len(questions) == 0) {
+        chat.write({ id: event.id, result: { answers: {} } });
+        return;
+    }
+    let req_key = "req_" + event.id;
+    let state = { answers: {}, left: len(questions), over: false, cards: [] };
+    for (q in questions) {
+        let qid = q.id ?? q.question ?? "q";
+        let title = q.header != null ? q.header + ": " + (q.question ?? "") : (q.question ?? "?");
+        let labels = [];
+        let recommended = null;
+        for (opt in q.options ?? []) {
+            let label = opt.label ?? "";
+            if (recommended == null && label.ends_with("(Recommended)")) recommended = len(labels);
+            labels.push(label);
+        }
+        state.cards.push(chat.question(title, labels, recommended, 300, answer => user_input_answered(chat, said, event.id, req_key, state, qid, answer)));
+    }
+    said.pending_requests[req_key] = () => withdraw_user_input(state);
+}
+
+func withdraw_user_input(state) {
+    state.over = true;
+    for (withdraw in state.cards) withdraw();
+}
+
+func user_input_answered(chat, said, id, req_key, state, qid, answer) {
+    if (state.over) return;
+    if (answer == null) {
+        withdraw_user_input(state);
+        said.pending_requests[req_key] = null;
+        chat.write({ id: id, result: { answers: {} } });
+        return;
+    }
+    state.answers[qid] = { answers: [answer] };
+    state.left = state.left - 1;
+    if (state.left > 0) return;
+    state.over = true;
+    said.pending_requests[req_key] = null;
+    chat.write({ id: id, result: { answers: state.answers } });
 }
 
 // The script a command runs, out of the shell it's wrapped in on Windows, "...powershell.exe" -Command 'ls'
@@ -472,14 +674,16 @@ func counted(chat, said, usage) {
 // Where it stands against its plan's limits, each of its windows as chat.limit says it, the five hour one and the week.
 // Codex says no warning of its own, so one goes up past nine tenths
 func limits_said(chat, limits) {
-    if (limits == null || chat.limit == null) return;
+    if (limits == null) return;
     for (window in [limits.primary, limits.secondary]) {
         if (window == null) continue;
         let used = (window.usedPercent ?? -100) / 100;
         let minutes = window.windowDurationMins ?? 0;
         let kind = minutes >= 10000 ? "seven_day" : minutes == 300 ? "five_hour" : "usage";
         let status = limits.rateLimitReachedType != null && used >= 1 ? "rejected" : used >= 0.9 ? "allowed_warning" : "allowed";
-        chat.limit({ kind: kind, status: status, used: used, resets: window.resetsAt ?? 0 });
+        let payload = { kind: kind, status: status, used: used, resets: window.resetsAt ?? 0 };
+        if (chat.limit != null) chat.limit(payload);
+        if (hex_of.hex?.agent_limit != null) hex_of.hex.agent_limit("codex", payload);
     }
 }
 
@@ -504,14 +708,25 @@ func started(chat, said, item) {
     else if (item.type == "mcpToolCall") chat.tool(item.id, "mcp__" + item.server + "__" + item.tool, item.arguments ?? "");
     else if (item.type == "webSearch") chat.tool(item.id, "web_search", item.query ?? "");
     else if (item.type == "fileChange") chat.tool(item.id, "file_change", changes_of(item));
+    else if (item.type == "collabAgentToolCall") chat.tool(item.id, "collab_agent", { tool: item.tool, prompt: item.prompt, model: item.model });
+    else if (item.type == "subAgentActivity") {
+        if (chat.progress != null) chat.progress(item.agentThreadId ?? item.id, (item.kind ?? "step") + (item.agentPath != null ? " " + item.agentPath : ""));
+    }
+    else if (item.type == "dynamicToolCall") chat.tool(item.id, item.tool ?? "dynamic_tool", item.arguments ?? "");
+    else if (item.type == "imageView") chat.tool(item.id, "image_view", item.path ?? "");
+    else if (item.type == "imageGeneration") chat.tool(item.id, "image_generation", item.revisedPrompt ?? item.prompt ?? "");
 }
 
-func completed(chat, item) {
+func completed(chat, said, item) {
     if (item == null) return;
-    if (item.type == "agentMessage") chat.text(item.text ?? "");
+    if (item.type == "agentMessage") {
+        if (said.streamed_text[item.id] != true) chat.text(item.text ?? "");
+    }
     else if (item.type == "reasoning") {
-        let summary = (item.summary ?? []).join("\n");
-        if (len(summary) > 0) chat.thinking(summary);
+        if (said.streamed_reasoning[item.id] != true) {
+            let summary = (item.summary ?? []).join("\n");
+            if (len(summary) > 0) chat.thinking(summary);
+        }
     }
     else if (item.type == "commandExecution") {
         if (item.status == "declined") chat.tool_done(item.id, false, "Declined, Hex's tools do this (hex_search, hex_read, hex_files)");
@@ -520,6 +735,13 @@ func completed(chat, item) {
     else if (item.type == "mcpToolCall") chat.tool_done(item.id, item.status != "failed", item.result?.content ?? item.error ?? "");
     else if (item.type == "webSearch") chat.tool_done(item.id, true, item.query ?? "");
     else if (item.type == "fileChange") chat.tool_done(item.id, item.status != "failed" && item.status != "declined", changes_of(item));
+    else if (item.type == "collabAgentToolCall") chat.tool_done(item.id, item.status != "failed", item.result ?? item.error ?? "");
+    else if (item.type == "subAgentActivity") {
+        if (chat.progress != null) chat.progress(item.agentThreadId ?? item.id, (item.kind ?? "step") + (item.agentPath != null ? " " + item.agentPath : ""));
+    }
+    else if (item.type == "dynamicToolCall") chat.tool_done(item.id, item.status != "failed", item.contentItems ?? item.result ?? item.error ?? "");
+    else if (item.type == "imageView") chat.tool_done(item.id, true, item.path ?? "");
+    else if (item.type == "imageGeneration") chat.tool_done(item.id, item.status != "failed", item.result ?? item.revisedPrompt ?? "");
     else if (item.type == "contextCompaction") chat.compacted({ trigger: "auto" });
     else if (item.type == "plan") chat.note(item.text ?? "");
 }
